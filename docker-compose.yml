@@ -1,0 +1,285 @@
+version: '3.9'
+
+services:
+  # PostgreSQL Database
+  postgres:
+    image: postgres:16-alpine
+    container_name: medchain-postgres
+    environment:
+      POSTGRES_USER: medchain
+      POSTGRES_PASSWORD: medchain_pass
+      POSTGRES_DB: medchain_db
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./infrastructure/docker/postgres/init.sql:/docker-entrypoint-initdb.d/init.sql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U medchain"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - medchain-network
+
+  # Redis Cache & Message Broker
+  redis:
+    image: redis:7-alpine
+    container_name: medchain-redis
+    command: redis-server --appendonly yes
+    ports:
+      - "6379:6379"
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+    networks:
+      - medchain-network
+
+  # ChromaDB Vector Database
+  chromadb:
+    image: chromadb/chroma:latest
+    container_name: medchain-chromadb
+    ports:
+      - "8001:8000"
+    volumes:
+      - chroma_data:/chroma/chroma
+    environment:
+      - IS_PERSISTENT=TRUE
+      - ANONYMIZED_TELEMETRY=FALSE
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8000/api/v1/heartbeat"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - medchain-network
+
+  # Ollama (LLM Inference)
+  ollama:
+    image: ollama/ollama:latest
+    container_name: medchain-ollama
+    ports:
+      - "11434:11434"
+    volumes:
+      - ollama_data:/root/.ollama
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:11434/api/tags"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+    networks:
+      - medchain-network
+
+  # Solana Test Validator (Development only)
+  solana-validator:
+    image: solanalabs/solana:stable
+    container_name: medchain-solana
+    command: solana-test-validator --rpc-port 8899 --faucet-port 9900 --reset
+    ports:
+      - "8899:8899"  # RPC
+      - "9900:9900"  # Faucet
+      - "8900:8900"  # Websocket
+    healthcheck:
+      test: ["CMD", "solana", "cluster-version", "--url", "http://localhost:8899"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+    networks:
+      - medchain-network
+
+  # IPFS Node (Optional - for decentralized storage)
+  ipfs:
+    image: ipfs/kubo:latest
+    container_name: medchain-ipfs
+    ports:
+      - "4001:4001"   # P2P
+      - "5001:5001"   # API
+      - "8080:8080"   # Gateway
+    volumes:
+      - ipfs_data:/data/ipfs
+      - ipfs_staging:/export
+    environment:
+      - IPFS_PROFILE=server
+    networks:
+      - medchain-network
+
+  # Prometheus (Metrics)
+  prometheus:
+    image: prom/prometheus:latest
+    container_name: medchain-prometheus
+    ports:
+      - "9090:9090"
+    volumes:
+      - ./infrastructure/monitoring/prometheus.yml:/etc/prometheus/prometheus.yml
+      - prometheus_data:/prometheus
+    command:
+      - '--config.file=/etc/prometheus/prometheus.yml'
+      - '--storage.tsdb.path=/prometheus'
+    networks:
+      - medchain-network
+
+  # Grafana (Visualization)
+  grafana:
+    image: grafana/grafana:latest
+    container_name: medchain-grafana
+    ports:
+      - "3000:3000"
+    environment:
+      - GF_SECURITY_ADMIN_USER=admin
+      - GF_SECURITY_ADMIN_PASSWORD=admin
+      - GF_USERS_ALLOW_SIGN_UP=false
+    volumes:
+      - grafana_data:/var/lib/grafana
+      - ./infrastructure/monitoring/grafana:/etc/grafana/provisioning
+    depends_on:
+      - prometheus
+    networks:
+      - medchain-network
+
+  # API Gateway
+  api-gateway:
+    build:
+      context: .
+      dockerfile: services/api-gateway/Dockerfile
+    container_name: medchain-api-gateway
+    ports:
+      - "8000:8000"
+    environment:
+      - ENVIRONMENT=development
+      - DATABASE_URL=postgresql+asyncpg://medchain:medchain_pass@postgres:5432/medchain_db
+      - REDIS_URL=redis://redis:6379/0
+      - OLLAMA_BASE_URL=http://ollama:11434
+    depends_on:
+      - postgres
+      - redis
+      - ollama
+    volumes:
+      - ./services/api-gateway:/app
+      - ./shared:/shared
+    command: uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload
+    networks:
+      - medchain-network
+
+  # Agent Orchestrator
+  agent-orchestrator:
+    build:
+      context: .
+      dockerfile: services/agent-orchestrator/Dockerfile
+    container_name: medchain-agent-orchestrator
+    ports:
+      - "8001:8001"
+    environment:
+      - ENVIRONMENT=development
+      - DATABASE_URL=postgresql+asyncpg://medchain:medchain_pass@postgres:5432/medchain_db
+      - REDIS_URL=redis://redis:6379/0
+      - OLLAMA_BASE_URL=http://ollama:11434
+      - CHROMA_HOST=chromadb
+      - CHROMA_PORT=8000
+    depends_on:
+      - postgres
+      - redis
+      - ollama
+      - chromadb
+    volumes:
+      - ./services/agent-orchestrator:/app
+      - ./shared:/shared
+    command: uvicorn app.main:app --host 0.0.0.0 --port 8001 --reload
+    networks:
+      - medchain-network
+
+  # Diagnosis Service
+  diagnosis-service:
+    build:
+      context: .
+      dockerfile: services/diagnosis-service/Dockerfile
+    container_name: medchain-diagnosis
+    ports:
+      - "8002:8002"
+    environment:
+      - ENVIRONMENT=development
+      - DATABASE_URL=postgresql+asyncpg://medchain:medchain_pass@postgres:5432/medchain_db
+      - REDIS_URL=redis://redis:6379/0
+      - OLLAMA_BASE_URL=http://ollama:11434
+      - CHROMA_HOST=chromadb
+      - CHROMA_PORT=8000
+    depends_on:
+      - postgres
+      - redis
+      - ollama
+      - chromadb
+    volumes:
+      - ./services/diagnosis-service:/app
+      - ./shared:/shared
+    command: uvicorn app.main:app --host 0.0.0.0 --port 8002 --reload
+    networks:
+      - medchain-network
+
+  # Blockchain Service
+  blockchain-service:
+    build:
+      context: .
+      dockerfile: services/blockchain-service/Dockerfile
+    container_name: medchain-blockchain
+    ports:
+      - "8004:8004"
+    environment:
+      - ENVIRONMENT=development
+      - DATABASE_URL=postgresql+asyncpg://medchain:medchain_pass@postgres:5432/medchain_db
+      - REDIS_URL=redis://redis:6379/0
+      - SOLANA_RPC_URL=http://solana-validator:8899
+      - SOLANA_NETWORK=localnet
+    depends_on:
+      - postgres
+      - redis
+      - solana-validator
+    volumes:
+      - ./services/blockchain-service:/app
+      - ./shared:/shared
+    command: uvicorn app.main:app --host 0.0.0.0 --port 8004 --reload
+    networks:
+      - medchain-network
+
+  # Celery Worker (for async tasks)
+  celery-worker:
+    build:
+      context: .
+      dockerfile: infrastructure/docker/celery/Dockerfile
+    container_name: medchain-celery-worker
+    environment:
+      - CELERY_BROKER_URL=redis://redis:6379/1
+      - CELERY_RESULT_BACKEND=redis://redis:6379/2
+      - DATABASE_URL=postgresql+asyncpg://medchain:medchain_pass@postgres:5432/medchain_db
+    depends_on:
+      - postgres
+      - redis
+    volumes:
+      - ./services:/app/services
+      - ./shared:/app/shared
+    command: celery -A shared.celery.app worker --loglevel=info
+    networks:
+      - medchain-network
+
+networks:
+  medchain-network:
+    driver: bridge
+
+volumes:
+  postgres_data:
+  redis_data:
+  chroma_data:
+  ollama_data:
+  ipfs_data:
+  ipfs_staging:
+  prometheus_data:
+  grafana_data:
